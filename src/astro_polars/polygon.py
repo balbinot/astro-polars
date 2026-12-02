@@ -10,11 +10,17 @@ Polygons are ``(N, 2)`` arrays of ``(x, y)`` vertices, given open or closed
 from __future__ import annotations
 
 import threading
+from typing import TYPE_CHECKING
 
 import numba
 import numpy as np
 import polars as pl
 from numba import njit
+
+from ._utils import to_expr
+
+if TYPE_CHECKING:
+    from polars._typing import IntoExpr
 
 __all__ = ["inpoly", "inpoly_parallel", "in_polygon", "pinside", "close_polygon"]
 
@@ -81,24 +87,26 @@ def close_polygon(polygon) -> np.ndarray:
     return poly
 
 
-def in_polygon(polygon, x: str = "x", y: str = "y") -> pl.Expr:
+def in_polygon(polygon, x: IntoExpr = "x", y: IntoExpr = "y") -> pl.Expr:
     """Boolean expression: is ``(x, y)`` inside ``polygon``? (numba backend)
 
-    ``x`` and ``y`` are column names. Works on DataFrames and LazyFrames,
-    including streaming:
+    ``x`` and ``y`` are column names or expressions. Works on DataFrames and
+    LazyFrames, including streaming:
 
         lf.filter(in_polygon(poly, "g_r", "g"))
     """
     poly = close_polygon(polygon)
 
     def _batch(s: pl.Series) -> pl.Series:
-        xs = s.struct.field(x).cast(pl.Float64).to_numpy()
-        ys = s.struct.field(y).cast(pl.Float64).to_numpy()
+        xs = s.struct.field("x").cast(pl.Float64).to_numpy()
+        ys = s.struct.field("y").cast(pl.Float64).to_numpy()
         with _NUMBA_LOCK:
             mask = inpoly_parallel(xs, ys, poly)
         return pl.Series(mask, dtype=pl.Boolean)
 
-    return pl.struct(x, y).map_batches(_batch, return_dtype=pl.Boolean, is_elementwise=True)
+    return pl.struct(to_expr(x).alias("x"), to_expr(y).alias("y")).map_batches(
+        _batch, return_dtype=pl.Boolean, is_elementwise=True
+    )
 
 
 def pinside(df, poly, x: str = "x", y: str = "y", name: str = "inside") -> pl.Expr:
