@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `io.gaia_dr4`: read Gaia DR4 tables in their HEALPix region layout (`region=<name>/sector_NNN/*.parquet`). `scan_gaia_dr4` prunes regions from their names (no lookup CSV needed), then files and row groups through `source_id` ranges of order-8 pixels, then applies the exact cut, for a cone, an ICRS polygon, or a polygon or box in a rotated frame (matrix or pole and origin), and for lists of `source_id`. Helpers: `decode_region`, `encode_region`, `region_source_id_range`, `find_regions`, `regions_for_source_ids`, `select_regions`, `selection_pixels`. Tested on a synthetic tree in the DR4 layout only.
+- `in_polygon` accepts expressions as well as column names for `x` and `y`.
+
 Fixes from an audit against astropy, healpy, matplotlib and the papers:
 
 - `surveys.gaia.estimate_grvs` added the polynomial to G instead of G_RP (Gaia Collaboration 2018, Eqs. 2 and 3 give `G_RVS - G_RP`), so estimates were too faint by `G - G_RP` (0.1 to 1.7 mag).
