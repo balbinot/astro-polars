@@ -247,3 +247,172 @@ def test_columns_maps_phase_space_too():
     assert out["R"].item() == pytest.approx(5.0)
     assert out["Lz"].item() == pytest.approx(4.0 * 1.0 - 3.0 * 2.0)
     assert out["Ekin"].item() == pytest.approx(2.5)
+
+
+# -- Jacobi energy in rotating (barred) potentials ------------------------------------------
+class RotatingBar:
+    """Plummer sphere + quadrupole bar, rotating like AGAMA's ``rotation`` modifier.
+
+    AGAMA convention: the figure turns anticlockwise about +z by psi(t) = W t,
+    Phi(R, phi, t) = Phi0(R, phi - psi(t)). ``growth`` makes the bar amplitude
+    grow linearly with time (AGAMA's ``scale`` modifier).
+    """
+
+    def __init__(self, W, growth=0.0, gm=G * 1e11, amp=3e5, name="Rotating MockBar"):
+        self.W, self.growth, self.gm, self.amp, self.name = W, growth, gm, amp, name
+
+    def __repr__(self):
+        return f"{self.name} (symmetry: Bisymmetric)"
+
+    def potential(self, xyz, t=0.0):
+        x, y, z = np.atleast_2d(xyz).T
+        psi = self.W * t
+        xp = x * np.cos(psi) + y * np.sin(psi)
+        yp = -x * np.sin(psi) + y * np.cos(psi)
+        r2 = x**2 + y**2 + z**2
+        amp = self.amp * (1 + self.growth * t)
+        return -self.gm / np.sqrt(r2 + 1.0) - amp * (xp**2 - yp**2) / (r2 + 9.0) ** 2
+
+
+class Composite:
+    """Minimal stand-in for an AGAMA composite potential (repr, len, indexing)."""
+
+    def __init__(self, *parts):
+        self.parts = parts
+
+    def __repr__(self):
+        return "CompositePotential{ " + ", ".join(repr(p) for p in self.parts) + " }"
+
+    def __len__(self):
+        return len(self.parts)
+
+    def __getitem__(self, i):
+        return self.parts[i]
+
+    def potential(self, xyz, t=0.0):
+        return sum(p.potential(xyz, t=t) for p in self.parts)
+
+
+class Static(Kepler):
+    def potential(self, xyz, t=0.0):
+        return super().potential(xyz)
+
+
+def _leapfrog(pot, xv, dt, nstep, every):
+    """Inertial-frame orbit in a time-dependent potential (numerical gradient)."""
+    eps = 1e-5
+    offs = np.vstack([np.eye(3), -np.eye(3)]) * eps
+
+    def acc(x, t):
+        p = pot.potential(x + offs, t=t)
+        return -(p[:3] - p[3:]) / (2 * eps)
+
+    x, v, t = xv[:3].copy(), xv[3:].copy(), 0.0
+    out = [(t, *x, *v)]
+    for i in range(1, nstep + 1):
+        v = v + 0.5 * dt * acc(x, t)
+        x = x + dt * v
+        t += dt
+        v = v + 0.5 * dt * acc(x, t)
+        if i % every == 0:
+            out.append((t, *x, *v))
+    return np.array(out)
+
+
+@pytest.mark.parametrize("growth", [0.0, 2.0])
+def test_pattern_speed_read_from_rotating_potential(growth):
+    # anticlockwise in AGAMA = retrograde here: AGAMA W = -40 is a pattern speed of +40
+    bar = RotatingBar(W=-40.0, growth=growth)
+    assert dynamics.pattern_speed(bar) == pytest.approx(40.0, rel=1e-6)
+    assert dynamics.pattern_speed(bar, time=0.3) == pytest.approx(40.0, rel=1e-6)
+    assert dynamics.pattern_speed(Composite(Static(), bar)) == pytest.approx(40.0, rel=1e-6)
+    assert GalaxyModel(Composite(Static(), bar)).pattern_speed() == pytest.approx(40.0, rel=1e-6)
+    assert dynamics.pattern_speed(Static()) == 0.0
+    # a "Rotating" axisymmetric component has no pattern
+    assert dynamics.pattern_speed(RotatingBar(W=-40.0, amp=0.0)) == 0.0
+
+
+def test_pattern_speed_errors():
+    with pytest.raises(ValueError, match="different pattern speeds"):
+        dynamics.pattern_speed(Composite(RotatingBar(-40.0), RotatingBar(-20.0)))
+    with pytest.raises(ValueError, match="tilted or shifted"):
+        dynamics.pattern_speed(RotatingBar(-40.0, name="Tilted Rotating MockBar"))
+
+
+def test_jacobi_energy_without_bar_is_energy(halo, model):
+    out = halo.galactic.calc(["E", "EJ", "Lz"], potential=model)
+    assert out["EJ"].to_list() == out["E"].to_list()
+    out = halo.galactic.calc(["E", "EJ", "Lz"], potential=model, pattern_speed=30.0)
+    np.testing.assert_allclose(out["EJ"], out["E"] - 30.0 * out["Lz"], rtol=1e-12)
+    assert dynamics.available().filter(pl.col("name") == "EJ")["potential"].item()
+
+
+@pytest.mark.parametrize("W", [-40.0, 25.0])
+def test_jacobi_energy_conserved_in_rotating_bar(W):
+    bar = RotatingBar(W=W)
+    # prograde (clockwise, Lz > 0 here) disc-like orbit at R ~ 4 kpc
+    xv = np.array([4.0, 0.3, 0.2, 30.0, -250.0, 15.0])
+    orbit = _leapfrog(bar, xv, dt=2e-5, nstep=10_000, every=1000)
+    E, EJ = [], []
+    for t, *ps in orbit:
+        df = pl.DataFrame(dict(zip(dynamics.PHASE_SPACE, [[p] for p in ps])))
+        row = df.galactic.calc(["E", "EJ"], potential=bar, time=t).row(0, named=True)
+        E.append(row["E"])
+        EJ.append(row["EJ"])
+    E, EJ = np.array(E), np.array(EJ)
+    assert np.ptp(E) > 100  # the bar does work on the star...
+    assert np.ptp(EJ) < 1e-3 * np.ptp(E)  # ...but the Jacobi energy is conserved
+
+
+def test_jacobi_energy_uses_time_for_epot():
+    bar = RotatingBar(W=-40.0)
+    df = pl.DataFrame(
+        dict(zip(dynamics.PHASE_SPACE, [[4.0], [1.0], [0.0], [0.0], [-200.0], [0.0]]))
+    )
+    e0 = df.galactic.calc("Epot", potential=bar)["Epot"].item()
+    e1 = df.galactic.calc("Epot", potential=bar, time=0.01)["Epot"].item()
+    assert e0 == pytest.approx(bar.potential(np.array([[4.0, 1.0, 0.0]]))[0])
+    assert e1 == pytest.approx(bar.potential(np.array([[4.0, 1.0, 0.0]]), t=0.01)[0])
+    assert e0 != pytest.approx(e1)
+
+
+def test_agama_rotating_bar_jacobi_energy():
+    agama = pytest.importorskip("agama")
+    agama.setUnits(length=1, velocity=1, mass=1)
+    disc = agama.Potential(type="MiyamotoNagai", mass=6e10, scaleRadius=3.0, scaleHeight=0.3)
+    halo = agama.Potential(type="NFW", mass=8e11, scaleRadius=20.0)
+    # the Milky Way rotates clockwise in this frame: a prograde bar has a negative AGAMA rate
+    bar = agama.Potential(
+        type="Ferrers",
+        mass=1e10,
+        scaleRadius=4.0,
+        axisRatioY=0.4,
+        axisRatioZ=0.3,
+        rotation=[[0.0, 0.4], [1.0, 0.4 - 40.0]],
+    )
+    pot = agama.Potential(disc, halo, bar)
+    assert dynamics.pattern_speed(pot) == pytest.approx(40.0, rel=1e-5)
+    assert dynamics.pattern_speed(agama.Potential(disc, halo)) == 0.0
+
+    ic = np.array([4.0, 0.5, 0.2, 20.0, -190.0, 10.0])
+    times, traj = agama.orbit(potential=pot, ic=ic, time=1.0, trajsize=11)
+    E, EJ = [], []
+    for t, ps in zip(times, traj):
+        df = pl.DataFrame(dict(zip(dynamics.PHASE_SPACE, [[p] for p in ps])))
+        row = df.galactic.calc(["E", "EJ"], potential=pot, time=t).row(0, named=True)
+        E.append(row["E"])
+        EJ.append(row["EJ"])
+    E, EJ = np.array(E), np.array(EJ)
+    assert np.ptp(E) > 100
+    assert np.ptp(EJ) < 1e-3 * np.ptp(E)
+
+    # static bar, orbit integrated in a frame rotating with AGAMA's Omega=-40
+    static = agama.Potential(
+        disc,
+        halo,
+        agama.Potential(type="Ferrers", mass=1e10, scaleRadius=4.0, axisRatioY=0.4, axisRatioZ=0.3),
+    )
+    times, traj = agama.orbit(potential=static, ic=ic, time=1.0, trajsize=11, Omega=-40.0)
+    df = pl.DataFrame(dict(zip(dynamics.PHASE_SPACE, traj.T)))
+    out = df.galactic.calc(["E", "EJ"], potential=static, pattern_speed=40.0)
+    assert np.ptp(out["EJ"].to_numpy()) < 1e-3 * max(np.ptp(out["E"].to_numpy()), 1.0)
