@@ -26,6 +26,13 @@ are positive for prograde (disc-like) orbits. The azimuthal action, angle and
 frequency (``Jphi``, ``thetaphi``, ``Omegaphi``) use the same orientation, so
 ``Jphi = Lz`` in an axisymmetric potential. AGAMA's own ``Jphi`` has the
 opposite sign in this frame.
+
+In a potential with a rotating bar, ``EJ`` is the Jacobi energy
+``E - Omega_p Lz``, conserved along orbits in a uniformly rotating potential.
+The pattern speed ``Omega_p`` is read from AGAMA potentials built with the
+``rotation`` modifier (see `pattern_speed`), or given to `calc`; it follows
+the ``Lz`` convention (positive when the bar rotates with the Galaxy). Without
+a bar ``EJ`` equals ``E``.
 """
 
 from __future__ import annotations
@@ -48,6 +55,7 @@ __all__ = [
     "load_potential",
     "get_model",
     "set_default_potential",
+    "pattern_speed",
     "available",
     "calc_exprs",
     "Galactic",
@@ -158,8 +166,14 @@ class GalaxyModel:
             self._circular = (E, R * vc)
         return self._circular
 
+    def pattern_speed(self, time: float = 0.0) -> float:
+        """Pattern speed of the rotating part of the potential at ``time``; see `pattern_speed`."""
+        return pattern_speed(self, time)
+
     # -- numpy kernels (N, k) -> arrays ------------------------------------------
-    def epot(self, xyz: np.ndarray) -> np.ndarray:
+    def epot(self, xyz: np.ndarray, time: float = 0.0) -> np.ndarray:
+        if time:
+            return np.asarray(self.potential.potential(xyz, t=time), dtype=np.float64)
         return np.asarray(self.potential.potential(xyz), dtype=np.float64)
 
     def actions(self, xv: np.ndarray, angles: bool = False) -> dict[str, np.ndarray]:
@@ -222,6 +236,100 @@ def set_default_potential(potential) -> None:
     _default_potential[0] = potential
 
 
+# -- pattern speed of rotating (barred) potentials -------------------------------------
+def _components(pot) -> list:
+    """Components of a composite AGAMA potential; modifiers stay with their component."""
+    try:
+        composite = repr(pot).startswith("CompositePotential")
+    except Exception:  # pragma: no cover - exotic objects
+        composite = False
+    if not composite:
+        return [pot]
+    out = []
+    for i in range(len(pot)):
+        out += _components(pot[i])
+    return out
+
+
+def _azimuthal_modes(pot, time: float, mmax: int = 8, nphi: int = 64) -> np.ndarray:
+    """Fourier coefficients ``c_m`` (m = 0..mmax) of the potential in azimuth, on rings in z = 0.
+
+    Shape ``(n_radii, mmax + 1)``.
+    """
+    R = np.geomspace(0.5, 20.0, 8)
+    phi = np.arange(nphi) * (2 * np.pi / nphi)
+    RR, PP = np.meshgrid(R, phi, indexing="ij")
+    xyz = np.column_stack([(RR * np.cos(PP)).ravel(), (RR * np.sin(PP)).ravel(), np.zeros(RR.size)])
+    val = np.asarray(pot.potential(xyz, t=time), dtype=np.float64).reshape(RR.shape)
+    return np.fft.rfft(val, axis=1)[:, : mmax + 1]
+
+
+def _rotation_rate(pot, time: float, dt: float = 1e-4) -> float | None:
+    """d(psi)/dt of AGAMA's ``rotation`` angle (anticlockwise about +z), or None if axisymmetric.
+
+    Measured from the change of the azimuthal phase of the potential between
+    ``time - dt`` and ``time + dt``, so a bar whose amplitude or size changes
+    with time (AGAMA's ``scale`` modifier) is measured correctly.
+    """
+    a = _azimuthal_modes(pot, time - dt)
+    b = _azimuthal_modes(pot, time + dt)
+    power = (np.abs(a[:, 1:]) * np.abs(b[:, 1:])).sum(axis=0)
+    scale = np.abs(a[:, 0]).sum() * np.abs(b[:, 0]).sum()
+    if not np.isfinite(power).all() or power.max() <= 1e-20 * max(scale, 1e-300):
+        return None
+    m = int(np.argmax(power)) + 1
+    # Phi(phi, t) = Phi0(phi - psi(t)): c_m picks up exp(-i m psi)
+    dphase = np.angle(np.sum(a[:, m] * np.conj(b[:, m])))
+    return dphase / m / (2 * dt)
+
+
+def pattern_speed(potential=None, time: float = 0.0, *, rtol: float = 1e-4) -> float:
+    """Pattern speed (km/s/kpc) of the rotating components of an AGAMA potential at ``time``.
+
+    Components built with AGAMA's ``rotation`` modifier (a constant angle,
+    ``[[t0, psi0], [t1, psi1], ...]`` or a file) are found in the potential
+    (or each component of a composite one) and their rotation rate is
+    measured from the potential itself, at ``time`` (AGAMA time units,
+    kpc / (km/s) ~ 0.978 Gyr). Returns 0 when nothing rotates.
+
+    The sign follows ``Lz`` in this package: positive for a bar rotating with
+    the Galaxy. In the Galactocentric frame used here (the Sun at X < 0 moving
+    towards +Y) the Galaxy rotates clockwise seen from the North Galactic
+    Pole, so a Milky Way bar has a *negative* rotation rate in AGAMA's own
+    convention: ``rotation=[[0, psi0], [1, psi0 - 39]]`` is a pattern speed
+    of +39 km/s/kpc here. The same holds for the ``Omega`` argument of
+    ``agama.orbit``: the pattern speed here is ``-Omega``.
+
+    Raises ``ValueError`` when components rotate at different speeds (the
+    Jacobi energy is then undefined) or when a rotating component is also
+    tilted or shifted (rotation about an axis other than Galactic z).
+    """
+    pot = potential.potential if isinstance(potential, GalaxyModel) else load_potential(potential)
+    speeds = []
+    for comp in _components(pot):
+        name = repr(comp)
+        if "Rotating" not in name:
+            continue
+        outer = name.split("Rotating")[0]
+        if "Tilted" in outer or "Shifted" in outer:
+            raise ValueError(
+                f"rotating component {name!r} is also tilted or shifted; only rotation "
+                "about the Galactic z axis is supported: pass pattern_speed= explicitly"
+            )
+        rate = _rotation_rate(comp, time)
+        if rate is not None:
+            speeds.append(-rate)
+    if not speeds:
+        return 0.0
+    speeds = np.asarray(speeds)
+    if np.ptp(speeds) > rtol * np.abs(speeds).max():
+        raise ValueError(
+            f"potential components rotate at different pattern speeds {speeds.tolist()}; "
+            "the Jacobi energy needs a single one: pass pattern_speed= explicitly"
+        )
+    return float(speeds.mean())
+
+
 # =============================================================================
 # Quantity registry
 # =============================================================================
@@ -254,12 +362,22 @@ ALIASES = {
 
 
 class _Context:
-    def __init__(self, solar, potential, interp, columns, full_angles):
+    def __init__(
+        self, solar, potential, interp, columns, full_angles, time=0.0, pattern_speed=None
+    ):
         self.solar = galactic._solar(solar)
         self._potential = potential
         self._interp = interp
         self._columns = columns
         self.full_angles = full_angles
+        self.time = float(time)
+        self._pattern_speed = pattern_speed
+
+    @property
+    def pattern_speed(self) -> float:
+        if self._pattern_speed is None:
+            self._pattern_speed = self.model.pattern_speed(self.time)
+        return float(self._pattern_speed)
 
     def col(self, name: str) -> pl.Expr:
         return pl.col(self._columns.get(name, name))
@@ -509,15 +627,25 @@ def _Ekin(ctx):
 
 @_quantity("Epot", ["X", "Y", "Z"], potential=True)
 def _Epot(ctx):
-    """Potential energy per unit mass (km/s)^2."""
+    """Potential energy per unit mass at ``time`` (km/s)^2."""
     m = ctx.model
-    return _numpy_map(ctx, ["X", "Y", "Z"], m.epot, pl.Float64)
+    t = ctx.time
+    return _numpy_map(ctx, ["X", "Y", "Z"], lambda a: m.epot(a, t), pl.Float64)
 
 
 @_quantity("E", ["Epot", "Ekin"])
 def _E(ctx):
     """Total energy per unit mass (km/s)^2."""
     return ctx.col("Epot") + ctx.col("Ekin")
+
+
+@_quantity("EJ", ["E", "Lz"], potential=True)
+def _EJ(ctx):
+    """Jacobi energy E - Omega_p Lz for a rotating (barred) potential; = E without a bar (km/s)^2."""
+    om = ctx.pattern_speed
+    if om == 0.0:
+        return ctx.col("E")
+    return ctx.col("E") - om * ctx.col("Lz")
 
 
 # -- orbit extent and circular orbits ---------------------------------------------------
@@ -732,6 +860,8 @@ def calc_exprs(
     interp: bool = False,
     columns: dict[str, str] | None = None,
     overwrite: bool = False,
+    time: float = 0.0,
+    pattern_speed: float | None = None,
 ) -> list[list[pl.Expr]]:
     """Expressions for `calc`, in waves: apply each list with one ``with_columns``.
 
@@ -744,7 +874,7 @@ def calc_exprs(
     waves = _plan(targets, existing, overwrite)
     planned = {n for w in waves for n in w}
     full = any(n in planned for n in _ANGLES + _FREQS)
-    ctx = _Context(solar, potential, interp, columns, full)
+    ctx = _Context(solar, potential, interp, columns, full, time, pattern_speed)
     return [[_REGISTRY[n].build(ctx).alias(n) for n in w] for w in waves]
 
 
@@ -769,6 +899,8 @@ class Galactic:
         interp: bool = False,
         overwrite: bool = False,
         keep_intermediate: bool = False,
+        time: float = 0.0,
+        pattern_speed: float | None = None,
     ):
         """Add derived kinematic and dynamical quantities, with their dependencies.
 
@@ -800,6 +932,19 @@ class Galactic:
             Recompute requested quantities that already exist as columns.
         keep_intermediate
             Keep helper columns (``_aa``, ``_periapo``, ...) instead of dropping them.
+        time
+            Time at which a time-dependent potential (e.g. a rotating bar) is
+            evaluated for ``Epot``, ``E`` and ``EJ``, in AGAMA time units
+            (kpc / (km/s), about 0.978 Gyr). Give the time of the snapshot.
+            Other potential quantities (actions, peri/apo, ...) use the
+            potential at time 0.
+        pattern_speed
+            Bar pattern speed for ``EJ`` (km/s/kpc), positive when the bar
+            rotates with the Galaxy (the sign of ``Lz``). ``None`` reads it from
+            the potential's AGAMA ``rotation`` modifier (0 if nothing rotates,
+            and then ``EJ = E``); see `pattern_speed`. Give it explicitly for a
+            static bar with orbits integrated in a rotating frame
+            (``agama.orbit(..., Omega=W)`` means ``pattern_speed=-W``).
         """
         df = self._df
         names = df.collect_schema().names()
@@ -811,6 +956,8 @@ class Galactic:
             interp=interp,
             columns=columns,
             overwrite=overwrite,
+            time=time,
+            pattern_speed=pattern_speed,
         )
         added: list[str] = []
         for exprs in waves:

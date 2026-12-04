@@ -53,7 +53,7 @@ the potential is loaded only if a requested quantity needs it.
 | Phase space | `X`, `Y`, `Z`, `vX`, `vY`, `vZ` |
 | Cylindrical, spherical | `R`, `phi`, `vR`, `vphi`, `r`, `vr`, `vtheta`, `vt`, `v_toomre` |
 | Angular momentum | `Lx`, `Ly`, `Lz`, `L`, `Lp` |
-| Energy (potential) | `Ekin`, `Epot`, `E` |
+| Energy (potential) | `Ekin`, `Epot`, `E`, `EJ` (Jacobi energy) |
 | Orbit extent (potential) | `peri`, `apo`, `ecc`, `RcircE`, `RcircL`, `Tcirc`, `Lcirc`, `circ` |
 | Actions (potential) | `JR`, `Jz`, `Jphi`, `Jtot`, `Jdiamond`, `Jphi_Jtot`, `sqrt_JR`, `sqrt_Jz`, `sqrt_Jphi`, `sqrt_Lz` |
 | Angles, frequencies (potential) | `thetaR`, `thetaz`, `thetaphi`, `OmegaR`, `Omegaz`, `Omegaphi` |
@@ -87,6 +87,41 @@ Models are cached, so the action finder is built once per potential.
 
 AGAMA runs in parallel (OpenMP) inside each Polars batch; quantities that
 need it work on lazy frames and on the streaming engine.
+
+## Jacobi energy in barred potentials
+
+`EJ` is the Jacobi energy `E - Omega_p * Lz`, the quantity conserved along
+orbits in a potential whose figure (a bar) rotates at a constant pattern
+speed `Omega_p`. Without a bar it equals `E`.
+
+```python
+import agama
+
+agama.setUnits(length=1, velocity=1, mass=1)
+bar = agama.Potential(type="Ferrers", mass=1e10, scaleRadius=4, axisRatioY=0.4,
+                      axisRatioZ=0.3, rotation=[[0, 0.4], [1, 0.4 - 39]])
+pot = agama.Potential(dynamics.load_potential("McMillan17"), bar)
+
+dynamics.pattern_speed(pot)                     # 39.0 km/s/kpc
+snap.galactic.calc(["E", "EJ"], potential=pot, time=t_snapshot)
+```
+
+- The pattern speed is read from AGAMA's `rotation` modifier: each component
+  of the potential that rotates is found and its rotation rate measured at
+  `time` (from the azimuthal phase of the potential, so a bar that also grows
+  with AGAMA's `scale` modifier is fine). Components rotating at different
+  speeds, or rotating about a tilted or shifted axis, raise an error.
+- `time` (AGAMA time units, kpc/(km/s) = 0.978 Gyr) is the time of the
+  snapshot. `Epot`, `E` and `EJ` evaluate the potential at that time, which
+  matters because the bar has moved. Give each snapshot its own `time`.
+- The sign follows `Lz`: positive for a bar rotating with the Galaxy. In this
+  frame the Galaxy rotates clockwise seen from the North Galactic Pole, so a
+  Milky Way bar has a negative rate in AGAMA's own (anticlockwise) convention,
+  as in `rotation=[[0, psi0], [1, psi0 - 39]]` above.
+- For a static bar with orbits integrated in a rotating frame
+  (`agama.orbit(..., Omega=W)`), pass the speed yourself:
+  `calc("EJ", potential=static_bar, pattern_speed=-W)`. An explicit
+  `pattern_speed` always overrides the one read from the potential.
 
 ## Reflex motion and GSR velocities
 
