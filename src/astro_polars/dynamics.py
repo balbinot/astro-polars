@@ -38,6 +38,7 @@ a bar ``EJ`` equals ``E``.
 from __future__ import annotations
 
 import os
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -406,16 +407,24 @@ def _numpy_map(
     """
 
     def run(s: pl.Series) -> pl.Series:
-        arr = np.column_stack(
-            [s.struct.field(c).cast(pl.Float64).to_numpy() for c in s.struct.fields]
+        fields = [s.struct.field(c).cast(pl.Float64) for c in s.struct.fields]
+        arr = np.ascontiguousarray(
+            np.column_stack([f.to_numpy() for f in fields]), dtype=np.float64
         )
-        arr = np.ascontiguousarray(arr, dtype=np.float64)
         if len(arr) == 0:
             return pl.Series(s.name, [], dtype=dtype)
         res = fn(arr)
         if isinstance(res, dict):
-            return pl.DataFrame(res).to_struct(s.name)
-        return pl.Series(s.name, np.asarray(res, dtype=np.float64))
+            out = pl.DataFrame(res).to_struct(s.name)
+        else:
+            out = pl.Series(s.name, np.asarray(res, dtype=np.float64))
+        # a null input gives a null result (not NaN), like the pure-expression quantities
+        valid = pl.Series(np.ones(len(arr), dtype=bool))
+        for f in fields:
+            valid = valid & f.is_not_null()
+        if not valid.all():
+            out = pl.select(pl.when(valid).then(out).alias(s.name)).to_series()
+        return out
 
     inputs = [ctx.col(c).alias(f"c{i}") for i, c in enumerate(cols)]
     return pl.struct(inputs).map_batches(run, return_dtype=dtype, is_elementwise=True)
@@ -813,16 +822,62 @@ def _needs_potential(name: str) -> bool:
     return any(_needs_potential(r) for r in q.requires)
 
 
-def _plan(targets: Sequence[str], existing: set[str], overwrite: bool) -> list[list[str]]:
-    """Quantities to compute, grouped in waves that only depend on earlier waves."""
+#: Quantities that change with the solar parameters (and everything built on them).
+_SOLAR_ROOTS = ("_gcpos", "_gcvel", "v_toomre")
+
+
+def _depends_on_solar(name: str) -> bool:
+    q = _REGISTRY.get(name)
+    if q is None:
+        return False
+    return name in _SOLAR_ROOTS or any(_depends_on_solar(r) for r in q.requires)
+
+
+def _plan(
+    targets: Sequence[str],
+    existing: set[str],
+    overwrite: bool,
+    pinned: frozenset = frozenset(),
+) -> tuple[list[list[str]], list[str]]:
+    """Quantities to compute, grouped in waves that only depend on earlier waves.
+
+    Also returns the existing columns that are reused although they depend on
+    the solar parameters or the potential and could be recomputed from other
+    columns (candidates for being out of date). With ``overwrite`` those are
+    recomputed, except the ``pinned`` ones (mapped by the user with ``columns``).
+    """
     needed: dict[str, int] = {}  # name -> wave
     missing: dict[str, str] = {}
+    reused: list[str] = []
+    derivable_cache: dict[str, bool] = {}
+
+    def derivable(name: str, stack: tuple = ()) -> bool:
+        """Can ``name`` be computed from the columns present (without using itself)?"""
+        if name not in derivable_cache:
+            q = _REGISTRY.get(name)
+            derivable_cache[name] = (
+                q is not None
+                and name not in stack
+                and all(r in existing or derivable(r, stack + (name,)) for r in q.requires)
+            )
+        return derivable_cache[name]
+
+    def refreshable(name: str) -> bool:
+        return (
+            name not in pinned
+            and (_depends_on_solar(name) or _needs_potential(name))
+            and derivable(name)
+        )
 
     def visit(name: str, stack: tuple, is_target: bool) -> int:
         if name in needed:
             return needed[name]
-        if name in existing and not (is_target and overwrite):
-            return -1
+        if name in existing:
+            fresh = refreshable(name)
+            if not (overwrite and (is_target or fresh)):
+                if fresh and name not in reused:
+                    reused.append(name)
+                return -1
         q = _REGISTRY.get(name)
         if q is None:
             missing[name] = stack[-1] if stack else name
@@ -843,7 +898,7 @@ def _plan(targets: Sequence[str], existing: set[str], overwrite: bool) -> list[l
     waves: list[list[str]] = [[] for _ in range(1 + max(needed.values(), default=-1))]
     for n, w in needed.items():
         waves[w].append(n)
-    return waves
+    return waves, reused
 
 
 def _canonical(names: str | Iterable[str]) -> list[str]:
@@ -871,7 +926,7 @@ def calc_exprs(
     targets = _canonical(names)
     columns = dict(columns or {})
     existing = set(schema) | set(columns)
-    waves = _plan(targets, existing, overwrite)
+    waves, _ = _plan(targets, existing, overwrite, frozenset(columns))
     planned = {n for w in waves for n in w}
     full = any(n in planned for n in _ANGLES + _FREQS)
     ctx = _Context(solar, potential, interp, columns, full, time, pattern_speed)
@@ -908,6 +963,17 @@ class Galactic:
         (``ra, dec, distance`` or ``parallax, pmra, pmdec, radial_velocity``)
         or from Galactocentric ``X, Y, Z, vX, vY, vZ``.
 
+        Reused columns keep the solar parameters and the potential they were
+        made with: ``solar=`` and ``potential=`` only act on what this call
+        computes. After changing either, pass ``overwrite=True``. On a
+        DataFrame, a reused column that disagrees with the ``solar`` /
+        ``potential`` of this call gives a warning (a LazyFrame is not checked).
+
+        Energies and angular momenta are only conserved along an orbit when
+        ``solar`` is the frame the orbit lives in and ``potential`` the one it
+        was integrated in. For data made with astropy's or AGAMA's default
+        Galactocentric frame use ``solar=SolarParameters.astropy()``.
+
         Parameters
         ----------
         quantities
@@ -929,7 +995,11 @@ class Galactic:
         interp
             Use AGAMA's interpolated action finder.
         overwrite
-            Recompute requested quantities that already exist as columns.
+            Recompute requested quantities that already exist as columns, and
+            also the existing columns they are built from that depend on
+            ``solar`` or ``potential`` (``X`` ... ``vZ``, ``Epot``, ``E``,
+            ``L``, ...) when their own inputs are present. Columns mapped with
+            ``columns`` are never recomputed as intermediates.
         keep_intermediate
             Keep helper columns (``_aa``, ``_periapo``, ...) instead of dropping them.
         time
@@ -948,17 +1018,17 @@ class Galactic:
         """
         df = self._df
         names = df.collect_schema().names()
-        waves = calc_exprs(
-            quantities,
-            names,
+        kwargs = dict(
             solar=solar,
             potential=potential,
             interp=interp,
             columns=columns,
-            overwrite=overwrite,
             time=time,
             pattern_speed=pattern_speed,
         )
+        waves = calc_exprs(quantities, names, overwrite=overwrite, **kwargs)
+        if not overwrite and isinstance(df, pl.DataFrame):
+            _warn_if_stale(df, quantities, names, kwargs)
         added: list[str] = []
         for exprs in waves:
             df = df.with_columns(exprs)
@@ -1052,6 +1122,41 @@ class Galactic:
         """Add the line-of-sight velocity in the Galactic standard of rest."""
         e = galactic.vgsr(lon, lat, radial_velocity, solar, frame)
         return self._df.with_columns(e.alias(name))
+
+
+def _warn_if_stale(df: pl.DataFrame, quantities, names, kwargs, nrows: int = 32) -> None:
+    """Warn when reused columns do not match the solar parameters / potential of this call.
+
+    The reused columns that depend on ``solar`` or the potential are
+    recomputed on the first rows and compared with the stored values.
+    """
+    columns = kwargs.get("columns") or {}
+    existing = set(names) | set(columns)
+    _, reused = _plan(_canonical(quantities), existing, False, frozenset(columns))
+    reused = [n for n in reused if not n.startswith("_")]
+    if not reused or df.height == 0:
+        return
+    head = df.head(nrows)
+    stale = []
+    for n in reused:
+        try:
+            fresh = head.galactic.calc(n, overwrite=True, **kwargs)
+            a = head[n].cast(pl.Float64).to_numpy()
+            b = fresh[n].cast(pl.Float64).to_numpy()
+        except Exception:  # e.g. AGAMA missing: nothing to compare with
+            continue
+        ok = np.isfinite(a) & np.isfinite(b)
+        if ok.any() and not np.allclose(a[ok], b[ok], rtol=1e-6, atol=1e-6):
+            stale.append(n)
+    if stale:
+        warnings.warn(
+            f"existing column(s) {stale} are reused, but differ from what this call "
+            "computes from the other columns with its solar parameters and potential "
+            "(were they made with other ones?). Quantities built on them inherit the "
+            "stored values: pass overwrite=True to recompute them, or drop the columns.",
+            UserWarning,
+            stacklevel=3,
+        )
 
 
 def _as_list(x) -> list[str]:

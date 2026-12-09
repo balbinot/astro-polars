@@ -5,6 +5,14 @@
 - `io.gaia_dr4`: read Gaia DR4 tables in their HEALPix region layout (`region=<name>/sector_NNN/*.parquet`). `scan_gaia_dr4` prunes regions from their names (no lookup CSV needed), then files and row groups through `source_id` ranges of order-8 pixels, then applies the exact cut, for a cone, an ICRS polygon, or a polygon or box in a rotated frame (matrix or pole and origin), and for lists of `source_id`. Helpers: `decode_region`, `encode_region`, `region_source_id_range`, `find_regions`, `regions_for_source_ids`, `select_regions`, `selection_pixels`. Tested on a synthetic tree in the DR4 layout only.
 - `in_polygon` accepts expressions as well as column names for `x` and `y`.
 
+Audit of energies and angular momenta (`df.galactic.calc`) against astropy, AGAMA and potentials written out in numpy. The formulas, units, signs and column order are right; the problems were in what gets reused:
+
+- `calc(..., overwrite=True)` only recomputed the requested names, on top of stored intermediate columns: after `calc("E", potential=A)`, `calc("E", potential=B, overwrite=True)` kept the `Epot` of A and returned the old energy, and `X` ... `vZ` made with other solar parameters were kept too. `overwrite=True` now also recomputes the stored columns the targets are built on that depend on `solar` or the potential.
+- Without `overwrite`, `solar=` and `potential=` are silently ignored for columns that already exist (e.g. after `surveys.gaia.process`). `calc` on a DataFrame now warns when a reused column disagrees with the `solar` / `potential` of the call.
+- `SolarParameters.astropy()` (the default frame of astropy >= 4.0, AGAMA and gala), `SolarParameters.from_astropy(frame)` and `SolarParameters.from_sun(R0, v_sun, z0)`. The package default Sun is another frame; using it on mocks made with those defaults makes `E` wander by up to ~1000 (km/s)^2 and `Lz` by tens of kpc km/s along an orbit.
+- Quantities from the potential (`Epot`, `E`, actions, `peri`, ...) are null where an input is null; they were NaN, unlike `Lz` and the other expression quantities.
+- Tests: energies in a triaxial potential (catches any X/Y/Z mix-up), and, with AGAMA, `E`, `Lz` and actions against direct AGAMA calls and astropy's `Galactocentric`, and conservation along an `agama.orbit` taken through the sky.
+
 Fixes from an audit against astropy, healpy, matplotlib and the papers:
 
 - `surveys.gaia.estimate_grvs` added the polynomial to G instead of G_RP (Gaia Collaboration 2018, Eqs. 2 and 3 give `G_RVS - G_RP`), so estimates were too faint by `G - G_RP` (0.1 to 1.7 mag).

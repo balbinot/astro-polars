@@ -72,6 +72,12 @@ class SolarParameters:
     vcirc : float
         Circular velocity at the Sun (velocity of the local standard of rest), km/s.
 
+    These defaults differ from astropy's and AGAMA's default Galactocentric
+    frame (R0 = 8.122 kpc, z0 = 20.8 pc, solar velocity (12.9, 245.6, 7.78)
+    km/s), which is `SolarParameters.astropy`. Using one frame on data made in
+    the other shifts energies by up to ~1000 (km/s)^2 and ``Lz`` by tens of
+    kpc km/s for halo orbits.
+
     The defaults are R0 = 8.2 kpc and vcirc = 232.8 km/s from McMillan (2017,
     MNRAS 465, 76) and (U, V, W) = (11.1, 12.24, 7.25) km/s from Schoenrich,
     Binney & Dehnen (2010, MNRAS 403, 1829).
@@ -83,6 +89,55 @@ class SolarParameters:
     V: float = 12.24
     W: float = 7.25
     vcirc: float = 232.8
+
+    @classmethod
+    def from_sun(
+        cls,
+        R0: float,
+        velocity: tuple[float, float, float],
+        z0: float = 0.0,
+        vcirc: float | None = None,
+    ) -> SolarParameters:
+        """Solar parameters from the Sun's total Galactocentric velocity ``(vX, vY, vZ)``.
+
+        This is how astropy (``galcen_v_sun``), AGAMA and gala give the solar
+        motion. ``vcirc`` only sets how ``vY`` is split between the local
+        standard of rest and ``V`` (used by ``v_toomre``); default: keep the
+        package ``V``.
+        """
+        vx, vy, vz = (float(v) for v in velocity)
+        if vcirc is None:
+            vcirc = vy - cls.V
+        return cls(R0=float(R0), z0=float(z0), U=vx, V=vy - vcirc, W=vz, vcirc=float(vcirc))
+
+    @classmethod
+    def astropy(cls, vcirc: float | None = None) -> SolarParameters:
+        """The default Galactocentric frame of astropy (>= 4.0), also AGAMA's and gala's default.
+
+        R0 = 8.122 kpc (GRAVITY 2018), z0 = 20.8 pc (Bennett & Bovy 2019) and
+        a solar velocity of (12.9, 245.6, 7.78) km/s (Drimmel & Poggio 2018).
+        Use it for simulations and mocks whose sky coordinates were made with
+        those defaults: energies and angular momenta are only conserved in the
+        frame the orbits were integrated in.
+        """
+        return cls.from_sun(8.122, (12.9, 245.6, 7.78), z0=0.0208, vcirc=vcirc)
+
+    @classmethod
+    def from_astropy(cls, frame=None, vcirc: float | None = None) -> SolarParameters:
+        """Solar parameters of an astropy ``Galactocentric`` frame (default: astropy's current one).
+
+        The frame's ``galcen_coord`` and ``roll`` are not used: the Galactic
+        centre is at ``l = b = 0`` here, as in astropy's defaults (to 0.5 arcsec).
+        """
+        import astropy.units as u
+        from astropy.coordinates import Galactocentric
+
+        frame = Galactocentric() if frame is None else frame
+        vsun = frame.galcen_v_sun
+        v = (vsun.d_xyz if hasattr(vsun, "d_xyz") else vsun.xyz).to_value(u.km / u.s)
+        return cls.from_sun(
+            frame.galcen_distance.to_value(u.kpc), tuple(v), frame.z_sun.to_value(u.kpc), vcirc
+        )
 
     @property
     def velocity(self) -> tuple[float, float, float]:

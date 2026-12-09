@@ -25,6 +25,34 @@ vY, vZ`, or the observables `ra, dec, pmra, pmdec, radial_velocity` with
 reused, internal helper columns (names starting with `_`) are dropped, and
 the potential is loaded only if a requested quantity needs it.
 
+Reused columns keep the solar parameters and potential they were made with:
+`solar=` and `potential=` only act on what the call computes. After changing
+either, pass `overwrite=True`, which recomputes the requested quantities and
+the columns they are built on (`X` ... `vZ`, `Epot`, `E`, `L`, ...). On a
+DataFrame, `calc` warns when a reused column disagrees with the `solar` and
+`potential` of the call.
+
+## Simulations and mocks: use their frame and potential
+
+Energies, angular momenta and actions are only conserved along an orbit in the
+frame the orbit lives in and the potential it was integrated in. Sky
+coordinates made with astropy's, AGAMA's (`getGalacticFromGalactocentric`) or
+gala's default Galactocentric frame need
+
+```python
+from astro_polars.galactic import SolarParameters
+
+sun = SolarParameters.astropy()  # R0 = 8.122, z0 = 0.0208, v_sun = (12.9, 245.6, 7.78)
+out = df.galactic.calc(["E", "Lz", "JR"], solar=sun, potential=sim_potential)
+```
+
+`SolarParameters.from_astropy(frame)` reads any astropy `Galactocentric`
+frame and `SolarParameters.from_sun(R0, (vX, vY, vZ), z0)` takes the Sun's
+total velocity. Reading such data with the package default Sun instead makes
+`E` wander by up to ~1000 (km/s)^2 and `Lz` by tens of kpc km/s along a halo
+orbit that conserves both. An `agama.Potential` given to `calc` must work in
+kpc and km/s (`agama.setUnits(length=1, velocity=1, mass=1)`).
+
 ## Frame and sign conventions
 
 - Galactocentric frame as astropy's `Galactocentric`: right-handed, Sun at
