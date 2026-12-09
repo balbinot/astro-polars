@@ -822,7 +822,7 @@ def _needs_potential(name: str) -> bool:
     return any(_needs_potential(r) for r in q.requires)
 
 
-#: Quantities that change with the solar parameters (and everything built on them).
+#: Quantities that use the solar parameters directly; everything built on them inherits it.
 _SOLAR_ROOTS = ("_gcpos", "_gcvel", "v_toomre")
 
 
@@ -833,63 +833,131 @@ def _depends_on_solar(name: str) -> bool:
     return name in _SOLAR_ROOTS or any(_depends_on_solar(r) for r in q.requires)
 
 
+@dataclass
+class _Plan:
+    """What a `calc` call computes, reuses and leaves behind."""
+
+    #: quantities to compute, in waves that only depend on earlier waves
+    waves: list[list[str]]
+    #: existing columns the call reads although `calc` could have computed them itself
+    reused: list[str]
+    #: for each reused column, the stored ``X`` ... ``vZ`` it is built on (itself, for those)
+    frame: dict[str, list[str]]
+    #: all stored ``X`` ... ``vZ`` that the observables could confirm
+    stored_frame: list[str]
+    #: existing columns built on columns this call recomputes, left as they are
+    outdated: list[str]
+
+    @property
+    def planned(self) -> set[str]:
+        return {n for w in self.waves for n in w}
+
+
 def _plan(
     targets: Sequence[str],
     existing: set[str],
     overwrite: bool,
     pinned: frozenset = frozenset(),
-) -> tuple[list[list[str]], list[str]]:
-    """Quantities to compute, grouped in waves that only depend on earlier waves.
+) -> _Plan:
+    """Decide which quantities to compute and which existing columns to reuse.
 
-    Also returns the existing columns that are reused although they depend on
-    the solar parameters or the potential and could be recomputed from other
-    columns (candidates for being out of date). With ``overwrite`` those are
-    recomputed, except the ``pinned`` ones (mapped by the user with ``columns``).
+    Existing columns are reused (except helper columns, whose names start with
+    ``_``: those are computed again whenever their inputs are there). With
+    ``overwrite`` the call recomputes
+
+    - the targets,
+    - the existing columns they are built on that depend on the potential
+      (``Epot``, ``E``, ...; their inputs are other columns of the frame, so
+      nothing is lost), and
+    - every existing column they are built on that itself depends on something
+      recomputed here, or on a missing ``X`` ... ``vZ`` that is computed here
+      (so one call never mixes old and new values),
+
+    except columns the user mapped with ``columns`` (``pinned``) and columns
+    that cannot be derived from the others. Galactocentric ``X`` ... ``vZ`` and
+    the kinematics built on them are therefore only rebuilt from the
+    observables when they are targets: how they were made (which distance and
+    radial-velocity columns) is not known here.
     """
+    wanted = set(targets)
     needed: dict[str, int] = {}  # name -> wave
     missing: dict[str, str] = {}
     reused: list[str] = []
-    derivable_cache: dict[str, bool] = {}
+    memo_derivable: dict[str, bool] = {}
+    memo_recompute: dict[str, bool] = {}
+    memo_changed: dict[str, bool] = {}
 
     def derivable(name: str, stack: tuple = ()) -> bool:
         """Can ``name`` be computed from the columns present (without using itself)?"""
-        if name not in derivable_cache:
+        if name not in memo_derivable:
             q = _REGISTRY.get(name)
-            derivable_cache[name] = (
+            memo_derivable[name] = (
                 q is not None
                 and name not in stack
                 and all(r in existing or derivable(r, stack + (name,)) for r in q.requires)
             )
-        return derivable_cache[name]
+        return memo_derivable[name]
 
-    def refreshable(name: str) -> bool:
+    def changed(name: str) -> bool:
+        """Does this call give ``name``, an input of an existing column, a new value?"""
+        if name in existing and not name.startswith("_"):
+            return recompute(name)
+        if name in PHASE_SPACE:
+            # not stored: computed now, from the observables and with the Sun of this
+            # call, which need not be what the existing column was made from
+            return True
+        return name in _REGISTRY and changed_inputs(name)
+
+    def changed_inputs(name: str) -> bool:
+        """Is ``name`` built, at any depth, on something this call gives a new value?"""
+        if name not in memo_changed:
+            memo_changed[name] = any(changed(r) for r in _REGISTRY[name].requires)
+        return memo_changed[name]
+
+    def recompute(name: str) -> bool:
+        """Does this call recompute the existing column ``name``?"""
+        if name not in memo_recompute:
+            if name.startswith("_"):
+                # helper columns kept by an earlier call (keep_intermediate) are not trusted:
+                # they may hold another Sun, or lack fields needed now
+                res = derivable(name)
+            elif not overwrite:
+                res = False
+            elif name in wanted:
+                res = True
+            elif name in pinned or not derivable(name):
+                res = False
+            else:
+                res = _needs_potential(name) or changed_inputs(name)
+            memo_recompute[name] = res
+        return memo_recompute[name]
+
+    def checkable(name: str) -> bool:
         return (
             name not in pinned
             and (_depends_on_solar(name) or _needs_potential(name))
             and derivable(name)
         )
 
-    def visit(name: str, stack: tuple, is_target: bool) -> int:
+    def visit(name: str, stack: tuple) -> int:
         if name in needed:
             return needed[name]
-        if name in existing:
-            fresh = refreshable(name)
-            if not (overwrite and (is_target or fresh)):
-                if fresh and name not in reused:
-                    reused.append(name)
-                return -1
+        if name in existing and not recompute(name):
+            if checkable(name) and name not in reused:
+                reused.append(name)
+            return -1
         q = _REGISTRY.get(name)
         if q is None:
             missing[name] = stack[-1] if stack else name
             return -1
         if name in stack:
             raise ValueError(f"circular dependency: {' -> '.join(stack + (name,))}")
-        wave = 1 + max([visit(r, stack + (name,), False) for r in q.requires], default=-1)
+        wave = 1 + max([visit(r, stack + (name,)) for r in q.requires], default=-1)
         needed[name] = wave
         return wave
 
     for t in targets:
-        visit(t, (), True)
+        visit(t, ())
     if missing:
         detail = ", ".join(
             f"{m!r} (needed by {by!r})" if by != m else repr(m) for m, by in missing.items()
@@ -898,7 +966,47 @@ def _plan(
     waves: list[list[str]] = [[] for _ in range(1 + max(needed.values(), default=-1))]
     for n, w in needed.items():
         waves[w].append(n)
-    return waves, reused
+
+    # the stored X ... vZ under each reused column, which the observables can confirm
+    def stored_frame(name: str, found: list[str], seen: set[str]) -> list[str]:
+        if name in seen:
+            return found
+        seen.add(name)
+        if name in PHASE_SPACE:
+            if name in existing and name not in needed and checkable(name):
+                found.append(name)
+        elif name in _REGISTRY:
+            for r in _REGISTRY[name].requires:
+                stored_frame(r, found, seen)
+        return found
+
+    frame = {n: sorted(stored_frame(n, [], set()), key=PHASE_SPACE.index) for n in reused}
+    kept = [c for c in PHASE_SPACE if c in existing and c not in needed and checkable(c)]
+
+    # existing columns that were made from what this call replaces, and are not replaced
+    recomputed = {n for n in needed if n in existing and not n.startswith("_")}
+    memo_built: dict[str, bool] = {}
+
+    def built_on_recomputed(name: str) -> bool:
+        if name not in memo_built:
+            memo_built[name] = any(
+                r in recomputed or (r in _REGISTRY and built_on_recomputed(r))
+                for r in _REGISTRY[name].requires
+            )
+        return memo_built[name]
+
+    outdated = []
+    if recomputed:
+        outdated = [
+            n
+            for n in _REGISTRY
+            if n in existing
+            and not n.startswith("_")
+            and n not in needed
+            and n not in pinned
+            and built_on_recomputed(n)
+        ]
+    return _Plan(waves, reused, frame, kept, outdated)
 
 
 def _canonical(names: str | Iterable[str]) -> list[str]:
@@ -921,16 +1029,33 @@ def calc_exprs(
     """Expressions for `calc`, in waves: apply each list with one ``with_columns``.
 
     ``schema`` holds the column names already present (they are reused, not
-    recomputed). Intermediate columns start with ``_``.
+    recomputed; see ``overwrite`` in `Galactic.calc`). Intermediate columns
+    start with ``_``.
     """
+    return _calc_exprs(
+        names,
+        schema,
+        solar=solar,
+        potential=potential,
+        interp=interp,
+        columns=columns,
+        overwrite=overwrite,
+        time=time,
+        pattern_speed=pattern_speed,
+    )[0]
+
+
+def _calc_exprs(
+    names, schema, *, solar, potential, interp, columns, overwrite, time, pattern_speed
+) -> tuple[list[list[pl.Expr]], _Plan]:
     targets = _canonical(names)
     columns = dict(columns or {})
     existing = set(schema) | set(columns)
-    waves, _ = _plan(targets, existing, overwrite, frozenset(columns))
-    planned = {n for w in waves for n in w}
+    plan = _plan(targets, existing, overwrite, frozenset(columns))
+    planned = plan.planned
     full = any(n in planned for n in _ANGLES + _FREQS)
     ctx = _Context(solar, potential, interp, columns, full, time, pattern_speed)
-    return [[_REGISTRY[n].build(ctx).alias(n) for n in w] for w in waves]
+    return [[_REGISTRY[n].build(ctx).alias(n) for n in w] for w in plan.waves], plan
 
 
 @pl.api.register_dataframe_namespace("galactic")
@@ -965,9 +1090,11 @@ class Galactic:
 
         Reused columns keep the solar parameters and the potential they were
         made with: ``solar=`` and ``potential=`` only act on what this call
-        computes. After changing either, pass ``overwrite=True``. On a
-        DataFrame, a reused column that disagrees with the ``solar`` /
-        ``potential`` of this call gives a warning (a LazyFrame is not checked).
+        computes (see ``overwrite``). On a DataFrame, ``calc`` warns when an
+        existing column is not what the call itself would compute from the
+        other columns, e.g. ``X`` ... ``vZ`` made with another Sun or an
+        ``E`` from another potential. This is judged on the first rows; a
+        LazyFrame is not checked.
 
         Energies and angular momenta are only conserved along an orbit when
         ``solar`` is the frame the orbit lives in and ``potential`` the one it
@@ -995,13 +1122,19 @@ class Galactic:
         interp
             Use AGAMA's interpolated action finder.
         overwrite
-            Recompute requested quantities that already exist as columns, and
-            also the existing columns they are built from that depend on
-            ``solar`` or ``potential`` (``X`` ... ``vZ``, ``Epot``, ``E``,
-            ``L``, ...) when their own inputs are present. Columns mapped with
-            ``columns`` are never recomputed as intermediates.
+            Recompute the requested quantities even if they exist as columns,
+            and with them the existing columns they are built on that depend
+            on the potential (``Epot``, ``E``, ...) or on anything else this
+            call recomputes. Stored ``X`` ... ``vZ`` are kept unless they are
+            requested themselves, because the columns they were made from
+            (distance, corrected radial velocity, ...) are not known here: to
+            change the Sun, list them together with what you need from them,
+            or start again from the observables. A warning names existing
+            columns built on recomputed ones that were not requested. Columns
+            mapped with ``columns`` are never recomputed as intermediates.
         keep_intermediate
-            Keep helper columns (``_aa``, ``_periapo``, ...) instead of dropping them.
+            Keep helper columns (``_aa``, ``_periapo``, ...) instead of dropping
+            them, to look at them. Later calls compute their own.
         time
             Time at which a time-dependent potential (e.g. a rotating bar) is
             evaluated for ``Epot``, ``E`` and ``EJ``, in AGAMA time units
@@ -1026,9 +1159,8 @@ class Galactic:
             time=time,
             pattern_speed=pattern_speed,
         )
-        waves = calc_exprs(quantities, names, overwrite=overwrite, **kwargs)
-        if not overwrite and isinstance(df, pl.DataFrame):
-            _warn_if_stale(df, quantities, names, kwargs)
+        waves, plan = _calc_exprs(quantities, names, overwrite=overwrite, **kwargs)
+        _warn_about_reuse(df, plan, kwargs)
         added: list[str] = []
         for exprs in waves:
             df = df.with_columns(exprs)
@@ -1124,39 +1256,149 @@ class Galactic:
         return self._df.with_columns(e.alias(name))
 
 
-def _warn_if_stale(df: pl.DataFrame, quantities, names, kwargs, nrows: int = 32) -> None:
-    """Warn when reused columns do not match the solar parameters / potential of this call.
+_POSITION = ("X", "Y", "Z")
+_VELOCITY = ("vX", "vY", "vZ")
+#: Relative difference (of the typical size of a quantity) above which a reused column is reported.
+_STALE_RTOL = 1e-4
 
-    The reused columns that depend on ``solar`` or the potential are
-    recomputed on the first rows and compared with the stored values.
+
+def _mismatch(stored: np.ndarray, fresh: np.ndarray, across: np.ndarray | None = None) -> bool:
+    """Do stored values differ from recomputed ones by more than rounding or float32 storage?
+
+    Arrays are ``(N,)`` or ``(N, 3)`` (vectors, compared by the length of the
+    difference). With unit vectors ``across``, only the part of the difference
+    perpendicular to them counts.
     """
-    columns = kwargs.get("columns") or {}
-    existing = set(names) | set(columns)
-    _, reused = _plan(_canonical(quantities), existing, False, frozenset(columns))
-    reused = [n for n in reused if not n.startswith("_")]
-    if not reused or df.height == 0:
-        return
+    stored = stored.reshape(len(stored), -1)
+    fresh = fresh.reshape(len(fresh), -1)
+    diff = stored - fresh
+    if across is not None:
+        diff = diff - (diff * across).sum(axis=1, keepdims=True) * across
+    ok = np.isfinite(diff).all(axis=1) & np.isfinite(fresh).all(axis=1)
+    if not ok.any():
+        return False
+    size = np.linalg.norm(fresh[ok], axis=1)
+    tol = _STALE_RTOL * (size + np.median(size)) + 1e-8
+    return bool((np.linalg.norm(diff[ok], axis=1) > tol).any())
+
+
+def _stale_columns(df: pl.DataFrame, plan: _Plan, kwargs: dict, nrows: int = 64) -> list[str]:
+    """Existing columns that are not what this call would compute, judged on the first rows.
+
+    Each reused column is recomputed from the columns it is built on and
+    compared with the stored values; potential quantities only when this call
+    uses the potential. The stored ``X`` ... ``vZ`` under the reused columns
+    are compared with what the observables give when this call uses the solar
+    parameters (``solar=`` given, or frame quantities computed now), and all
+    stored ``X`` ... ``vZ`` when it adds positions or velocities next to them.
+    A call that just builds on stored columns has nothing to compare them with.
+    """
+    reused = [n for n in plan.reused if not n.startswith("_")]
+    if df.height == 0:
+        return []
+    planned = plan.planned
+    uses_solar = kwargs["solar"] is not None or any(n in _SOLAR_ROOTS for n in planned)
+    uses_potential = (
+        kwargs["potential"] is not None
+        or bool(kwargs["time"])
+        or kwargs["pattern_speed"] is not None
+        or any(_REGISTRY[n].potential for n in planned)
+    )
+    frame: list[str] = []
+    if uses_solar:
+        frame = [c for c in PHASE_SPACE if any(c in plan.frame[n] for n in reused)]
+        if "_gcpos" in planned or "_gcvel" in planned:
+            frame = [c for c in PHASE_SPACE if c in frame or c in plan.stored_frame]
+    single = [
+        n
+        for n in reused
+        if n not in PHASE_SPACE
+        and (uses_solar if n == "v_toomre" else uses_potential or not _needs_potential(n))
+    ]
+    if not frame and not single:
+        return []
+
     head = df.head(nrows)
-    stale = []
-    for n in reused:
+    names = head.columns
+    cols = kwargs["columns"] or {}
+
+    def fresh(targets: Sequence[str]) -> pl.DataFrame:
+        waves, redo = _calc_exprs(targets, names, overwrite=True, **kwargs)
+        if not uses_solar and redo.planned.intersection(_SOLAR_ROOTS):
+            # would have to go back to the observables, with a Sun this call does not use
+            raise LookupError(targets)
+        out = head
+        for exprs in waves:
+            out = out.with_columns(exprs)
+        return out
+
+    def values(frame: pl.DataFrame, columns: Sequence[str]) -> np.ndarray:
+        return np.column_stack([frame[c].cast(pl.Float64).to_numpy() for c in columns])
+
+    def line_of_sight() -> np.ndarray:
+        """Unit vectors from the Sun to the stars, along the Galactocentric axes."""
+        sol = galactic._solar(kwargs["solar"])
+        ra, dec = pl.col(cols.get("ra", "ra")), pl.col(cols.get("dec", "dec"))
+        unit = galactic.galactocentric(ra, dec, pl.lit(1.0), None, None, None, sol)
+        return head.select(unit.struct.unnest()).to_numpy() - sol._sun_position()
+
+    stale: set[str] = set()
+    # The stored positions and velocities are compared, as vectors, with what the
+    # observables give. A full velocity vector only across the line of sight: it may
+    # have been made with another radial velocity column (e.g. a corrected one), which
+    # is no reason to distrust it. With a component missing, this call computes that one
+    # from its own radial velocity, so the stored ones have to match in full.
+    for vector in (_POSITION, _VELOCITY):
+        used = [n for n in frame if n in vector]
+        if not used:
+            continue
+        # components that are missing, or mapped by the user, are not questioned
+        have = [n in names and n not in cols for n in vector]
         try:
-            fresh = head.galactic.calc(n, overwrite=True, **kwargs)
-            a = head[n].cast(pl.Float64).to_numpy()
-            b = fresh[n].cast(pl.Float64).to_numpy()
+            new = values(fresh(vector), vector)
+            old = new.copy()
+            for i, n in enumerate(vector):
+                if have[i]:
+                    old[:, i] = values(head, [n])[:, 0]
+            across = line_of_sight() if vector is _VELOCITY and all(have) else None
+            if _mismatch(old, new, across):
+                stale.update(used)
+        except Exception:  # nothing to compare with
+            pass
+    for n in single:
+        try:
+            if stale.intersection(plan.frame[n]) or _mismatch(
+                values(head, [n]), values(fresh([n]), [n])
+            ):
+                stale.add(n)
         except Exception:  # e.g. AGAMA missing: nothing to compare with
             continue
-        ok = np.isfinite(a) & np.isfinite(b)
-        if ok.any() and not np.allclose(a[ok], b[ok], rtol=1e-6, atol=1e-6):
-            stale.append(n)
-    if stale:
+    return [n for n in frame if n in stale] + [n for n in single if n in stale]
+
+
+def _warn_about_reuse(df, plan: _Plan, kwargs: dict) -> None:
+    """Warn when existing columns do not fit what this call computes."""
+    if plan.outdated:
         warnings.warn(
-            f"existing column(s) {stale} are reused, but differ from what this call "
-            "computes from the other columns with its solar parameters and potential "
-            "(were they made with other ones?). Quantities built on them inherit the "
-            "stored values: pass overwrite=True to recompute them, or drop the columns.",
+            f"existing column(s) {plan.outdated} are built on columns that this call "
+            "recomputes and are left as they were, so they no longer match: list them "
+            "in the call too, or drop them.",
             UserWarning,
             stacklevel=3,
         )
+    if isinstance(df, pl.DataFrame):
+        stale = _stale_columns(df, plan, kwargs)
+        if stale:
+            warnings.warn(
+                f"existing column(s) {stale} are kept, but are not what this call computes "
+                "from the other columns with its solar parameters and potential, so the "
+                "result mixes the two. Were they made with another Sun or potential, or do "
+                "they mean something else (then rename them)? To recompute them, list them "
+                "in the call with overwrite=True (X ... vZ with the `columns` mapping they "
+                "were made with), or drop them first.",
+                UserWarning,
+                stacklevel=3,
+            )
 
 
 def _as_list(x) -> list[str]:
