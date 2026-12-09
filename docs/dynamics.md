@@ -26,18 +26,45 @@ reused, internal helper columns (names starting with `_`) are dropped, and
 the potential is loaded only if a requested quantity needs it.
 
 Reused columns keep the solar parameters and potential they were made with:
-`solar=` and `potential=` only act on what the call computes. After changing
-either, pass `overwrite=True`, which recomputes the requested quantities and
-the columns they are built on (`X` ... `vZ`, `Epot`, `E`, `L`, ...). On a
-DataFrame, `calc` warns when a reused column disagrees with the `solar` and
-`potential` of the call.
+`solar=` and `potential=` only act on what the call computes. On a DataFrame,
+`calc` warns when an existing column is not what the call itself would compute
+from the other columns (`X` ... `vZ` made with another Sun, an `E` from another
+potential, a column of yours that happens to be called `R` or `Lz`). The check
+uses the first rows; LazyFrames are not checked.
+
+`overwrite=True` recomputes the requested quantities and, with them, the
+stored columns they are built on that depend on the potential (`Epot`, `E`,
+...) or on anything else the call recomputes, so one call never mixes old and
+new values:
+
+```python
+out = out.galactic.calc(["E", "ecc"], potential=other, overwrite=True)  # new Epot, E, peri, apo
+```
+
+Stored `X` ... `vZ` are only rebuilt when they are requested themselves,
+because `calc` cannot know which distance or (corrected) radial velocity
+column they were made from. To change the Sun, list them together with what
+you need from them, or start again from the observables:
+
+```python
+names = ["X", "Y", "Z", "vX", "vY", "vZ", "Lz", "E"]
+out = out.galactic.calc(names, solar=sun, potential=pot, overwrite=True)
+```
+
+`calc` warns about existing columns that are built on recomputed ones and were
+not listed (they would no longer match).
+
+Reuse goes by name, so a column of yours called like a quantity is taken for
+it: a photometric `r` or `Y` band next to the astrometry would be used as the
+Galactocentric radius or `Y`. Rename such columns before calling `calc` (on a
+DataFrame the warning above reports them).
 
 ## Simulations and mocks: use their frame and potential
 
 Energies, angular momenta and actions are only conserved along an orbit in the
 frame the orbit lives in and the potential it was integrated in. Sky
-coordinates made with astropy's, AGAMA's (`getGalacticFromGalactocentric`) or
-gala's default Galactocentric frame need
+coordinates made with astropy's default `Galactocentric` frame or with AGAMA's
+`getGalacticFromGalactocentric` need
 
 ```python
 from astro_polars.galactic import SolarParameters
@@ -51,7 +78,9 @@ frame and `SolarParameters.from_sun(R0, (vX, vY, vZ), z0)` takes the Sun's
 total velocity. Reading such data with the package default Sun instead makes
 `E` wander by up to ~1000 (km/s)^2 and `Lz` by tens of kpc km/s along a halo
 orbit that conserves both. An `agama.Potential` given to `calc` must work in
-kpc and km/s (`agama.setUnits(length=1, velocity=1, mass=1)`).
+kpc and km/s (`agama.setUnits(length=1, velocity=1, mass=1)`). AGAMA's sky
+functions give proper motions as velocity over distance (km/s/kpc): divide
+them by 4.74047 to get mas/yr.
 
 ## Frame and sign conventions
 

@@ -100,10 +100,9 @@ class SolarParameters:
     ) -> SolarParameters:
         """Solar parameters from the Sun's total Galactocentric velocity ``(vX, vY, vZ)``.
 
-        This is how astropy (``galcen_v_sun``), AGAMA and gala give the solar
-        motion. ``vcirc`` only sets how ``vY`` is split between the local
-        standard of rest and ``V`` (used by ``v_toomre``); default: keep the
-        package ``V``.
+        This is how astropy (``galcen_v_sun``) and AGAMA give the solar motion.
+        ``vcirc`` only sets how ``vY`` is split between the local standard of
+        rest and ``V`` (used by ``v_toomre``); default: keep the package ``V``.
         """
         vx, vy, vz = (float(v) for v in velocity)
         if vcirc is None:
@@ -112,13 +111,16 @@ class SolarParameters:
 
     @classmethod
     def astropy(cls, vcirc: float | None = None) -> SolarParameters:
-        """The default Galactocentric frame of astropy (>= 4.0), also AGAMA's and gala's default.
+        """The default Galactocentric frame of astropy, which is also AGAMA's.
 
         R0 = 8.122 kpc (GRAVITY 2018), z0 = 20.8 pc (Bennett & Bovy 2019) and
-        a solar velocity of (12.9, 245.6, 7.78) km/s (Drimmel & Poggio 2018).
-        Use it for simulations and mocks whose sky coordinates were made with
-        those defaults: energies and angular momenta are only conserved in the
-        frame the orbits were integrated in.
+        a solar velocity of (12.9, 245.6, 7.78) km/s (Drimmel & Poggio 2018):
+        astropy's ``v4.0`` parameter set, which current astropy uses when
+        nothing is set, and the defaults of
+        ``agama.getGalactocentricFromGalactic``. Use it for
+        simulations and mocks whose sky coordinates were made with those
+        defaults: energies and angular momenta are only conserved in the frame
+        the orbits were integrated in.
         """
         return cls.from_sun(8.122, (12.9, 245.6, 7.78), z0=0.0208, vcirc=vcirc)
 
