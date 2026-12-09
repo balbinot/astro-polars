@@ -177,7 +177,8 @@ def test_calc_from_observables(rng, model):
 
 def test_existing_columns_are_reused():
     df = pl.DataFrame({"X": [1.0], "Y": [2.0], "Z": [3.0], "R": [99.0]})
-    assert df.galactic.calc("R")["R"].item() == 99.0
+    with pytest.warns(UserWarning, match="reused"):
+        assert df.galactic.calc("R")["R"].item() == 99.0
     assert df.galactic.calc("R", overwrite=True)["R"].item() == pytest.approx(np.sqrt(5))
 
 
@@ -416,3 +417,244 @@ def test_agama_rotating_bar_jacobi_energy():
     df = pl.DataFrame(dict(zip(dynamics.PHASE_SPACE, traj.T)))
     out = df.galactic.calc(["E", "EJ"], potential=static, pattern_speed=40.0)
     assert np.ptp(out["EJ"].to_numpy()) < 1e-3 * max(np.ptp(out["E"].to_numpy()), 1.0)
+
+
+# -- audit: independent checks of energies and angular momenta -------------------------------
+class Triaxial:
+    """Triaxial logarithmic halo plus a Miyamoto-Nagai disc, written out in numpy."""
+
+    def potential(self, xyz, t=0.0):
+        x, y, z = np.atleast_2d(xyz).T
+        halo = 0.5 * 200.0**2 * np.log(1.0 + x**2 + (y / 0.8) ** 2 + (z / 0.6) ** 2)
+        disc = -G * 6e10 / np.sqrt(x**2 + y**2 + (3.0 + np.sqrt(z**2 + 0.3**2)) ** 2)
+        return halo + disc
+
+
+def _sky_frame(rng, n=300):
+    return pl.DataFrame(
+        {
+            "ra": rng.uniform(0, 360, n),
+            "dec": np.degrees(np.arcsin(rng.uniform(-1, 1, n))),
+            "distance": 10 ** rng.uniform(-1, 1.7, n),
+            "pmra": rng.normal(0, 2, n),
+            "pmdec": rng.normal(0, 2, n),
+            "radial_velocity": rng.normal(0, 150, n),
+        }
+    )
+
+
+def test_energy_in_a_triaxial_potential(halo):
+    # a spherical test potential cannot see a mix-up of X, Y, Z
+    pot = Triaxial()
+    xv = halo.to_numpy()
+    ref = pot.potential(xv[:, :3]) + 0.5 * (xv[:, 3:] ** 2).sum(1)
+    shuffled = halo.select("vZ", "Z", "vY", "Y", "vX", "X")
+    for frame in (halo, shuffled):
+        out = frame.galactic.calc(["E", "Lx", "Ly", "Lz", "L"], potential=GalaxyModel(pot))
+        np.testing.assert_allclose(out["E"], ref, rtol=1e-13)
+        L = -np.cross(xv[:, :3], xv[:, 3:])
+        np.testing.assert_allclose(out.select("Lx", "Ly", "Lz").to_numpy(), L, rtol=1e-12)
+        np.testing.assert_allclose(out["L"], np.linalg.norm(L, axis=1), rtol=1e-12)
+    renamed = halo.rename({"X": "xg", "vY": "vyg"})
+    out = renamed.galactic.calc("E", potential=pot, columns={"X": "xg", "vY": "vyg"})
+    np.testing.assert_allclose(out["E"], ref, rtol=1e-13)
+
+
+def test_null_inputs_give_null_energy(halo, model):
+    df = halo.with_columns(pl.when(pl.int_range(pl.len()) % 5 != 0).then(pl.col("Y")).alias("Y"))
+    out = df.galactic.calc(["E", "Lz", "JR", "peri"], potential=model)
+    for c in ("E", "Lz", "JR", "peri"):
+        assert out[c].is_null().to_list() == df["Y"].is_null().to_list(), c
+    ok = out.drop_nulls("E")
+    ref = halo.galactic.calc("E", potential=model).filter(df["Y"].is_not_null())
+    np.testing.assert_allclose(ok["E"], ref["E"])
+
+
+def test_overwrite_recomputes_what_the_targets_are_built_on(rng):
+    import warnings
+
+    from astro_polars.galactic import SolarParameters
+
+    sky = _sky_frame(rng)
+    a, b = GalaxyModel(Kepler(1e12)), GalaxyModel(Kepler(2e12))
+    sun = SolarParameters.astropy()
+    first = sky.galactic.calc(["E", "Lz"], potential=a)
+    want = sky.galactic.calc(["E", "Lz"], potential=b, solar=sun)
+    assert not np.allclose(first["E"], want["E"], rtol=1e-3)
+
+    # without overwrite the stored columns win, and that is reported
+    with pytest.warns(UserWarning, match="overwrite=True"):
+        stale = first.galactic.calc(["E", "Lz"], potential=b, solar=sun)
+    np.testing.assert_allclose(stale["E"], first["E"])
+    # X..vZ made with another Sun, Epot with another potential
+    with pytest.warns(UserWarning, match="'X'"):
+        first.drop("E", "Epot", "Lz").galactic.calc("E", potential=a, solar=sun)
+    with pytest.warns(UserWarning, match="'Epot'"):
+        first.drop("E").galactic.calc("E", potential=b)
+
+    new = first.galactic.calc(["E", "Lz"], potential=b, solar=sun, overwrite=True)
+    for c in ("X", "vY", "Epot", "Ekin", "E", "Lz"):
+        np.testing.assert_allclose(new[c], want[c], rtol=1e-12, err_msg=c)
+
+    # consistent reuse is silent; so is a frame that only has phase-space columns
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        again = first.galactic.calc(["E", "ecc", "vphi"], potential=a)
+        np.testing.assert_allclose(again["E"], first["E"])
+        xv = want.select(dynamics.PHASE_SPACE)
+        xv.galactic.calc(["E", "v_toomre"], potential=a, solar=SolarParameters(vcirc=220.0))
+        # columns mapped by the user are theirs: never recomputed as intermediates
+        mapped = want.rename({"X": "my_x"}).with_columns(pl.col("my_x") + 1.0)
+        out = mapped.galactic.calc(
+            "Lz", columns={"X": "my_x"}, potential=b, solar=sun, overwrite=True
+        )
+        ref = want["Y"] * want["vX"] - (want["X"] + 1.0) * want["vY"]
+        np.testing.assert_allclose(out["Lz"], ref)
+
+
+def _astropy_galactocentric(df, **frame):
+    u = pytest.importorskip("astropy.units")
+    c = pytest.importorskip("astropy.coordinates")
+    s = c.SkyCoord(
+        ra=df["ra"].to_numpy() * u.deg,
+        dec=df["dec"].to_numpy() * u.deg,
+        distance=df["distance"].to_numpy() * u.kpc,
+        pm_ra_cosdec=df["pmra"].to_numpy() * u.mas / u.yr,
+        pm_dec=df["pmdec"].to_numpy() * u.mas / u.yr,
+        radial_velocity=df["radial_velocity"].to_numpy() * u.km / u.s,
+    ).transform_to(c.Galactocentric(**frame))
+    kms = u.km / u.s
+    return np.column_stack(
+        [s.x.to_value(u.kpc), s.y.to_value(u.kpc), s.z.to_value(u.kpc)]
+        + [s.v_x.to_value(kms), s.v_y.to_value(kms), s.v_z.to_value(kms)]
+    )
+
+
+def test_energy_from_sky_matches_astropy_frame(rng):
+    from astro_polars.galactic import SolarParameters
+
+    sky = _sky_frame(rng)
+    xv = _astropy_galactocentric(sky)  # astropy's default frame
+    pot = Triaxial()
+    E = pot.potential(xv[:, :3]) + 0.5 * (xv[:, 3:] ** 2).sum(1)
+    Lz = xv[:, 0] * xv[:, 4] - xv[:, 1] * xv[:, 3]
+    out = sky.galactic.calc(["E", "Lz", "L"], potential=pot, solar=SolarParameters.astropy())
+    assert np.abs(out["E"].to_numpy() - E).max() < 2.0  # (km/s)^2, of ~1e5
+    assert np.abs(out["Lz"].to_numpy() + Lz).max() < 0.5  # kpc km/s; opposite sign convention
+    Ltot = np.linalg.norm(np.cross(xv[:, :3], xv[:, 3:]), axis=1)
+    assert np.abs(out["L"].to_numpy() - Ltot).max() < 0.5
+    # the package default Sun is another frame: energies move by hundreds of (km/s)^2
+    other = sky.galactic.calc("E", potential=pot)
+    assert np.abs(other["E"].to_numpy() - E).max() > 100.0
+    assert SolarParameters.from_astropy().velocity == pytest.approx((12.9, 245.6, 7.78))
+    assert SolarParameters.from_astropy().R0 == pytest.approx(8.122)
+    assert SolarParameters.from_astropy().z0 == pytest.approx(0.0208)
+
+
+def _agama_milky_way(agama):
+    agama.setUnits(length=1, velocity=1, mass=1)
+    return agama.Potential(
+        dict(type="MiyamotoNagai", mass=6e10, scaleRadius=3.0, scaleHeight=0.3),
+        dict(type="NFW", mass=8e11, scaleRadius=20.0, axisRatioZ=0.8),
+        dict(type="Dehnen", mass=1e10, scaleRadius=0.7, gamma=1.0),
+    )
+
+
+def test_agama_energy_and_actions_match_direct_calls(rng, halo):
+    agama = pytest.importorskip("agama")
+    pot = _agama_milky_way(agama)
+    assert agama.G == pytest.approx(G, rel=1e-4)  # kpc, km/s, Msun
+    xv = halo.to_numpy()
+    E = pot.potential(xv[:, :3]) + 0.5 * (xv[:, 3:] ** 2).sum(1)
+    Lz = xv[:, 0] * xv[:, 4] - xv[:, 1] * xv[:, 3]
+    out = halo.galactic.calc(["E", "Epot", "Lz", "JR", "Jz", "Jphi"], potential=pot)
+    np.testing.assert_allclose(out["E"], E, rtol=1e-12)
+    np.testing.assert_allclose(out["Lz"], -Lz, rtol=1e-12)
+    J = agama.ActionFinder(pot)(xv)
+    bound = E < 0
+    np.testing.assert_allclose(out["JR"].to_numpy()[bound], J[bound, 0], rtol=1e-10)
+    np.testing.assert_allclose(out["Jz"].to_numpy()[bound], J[bound, 1], rtol=1e-10)
+    np.testing.assert_allclose(out["Jphi"].to_numpy()[bound], -J[bound, 2], rtol=1e-10)
+    np.testing.assert_allclose(out["Jphi"].to_numpy()[bound], out["Lz"].to_numpy()[bound])
+    # a potential loaded by name is the file AGAMA ships
+    named = dynamics.load_potential("McMillan17")
+    sun = np.array([[-8.2, 0.0, 0.0]])
+    vc = np.sqrt(-sun[0, 0] * named.force(sun)[0, 0])
+    assert 225 < vc < 240  # km/s: McMillan (2017) has 233 at 8.2 kpc
+
+
+def test_agama_orbit_from_sky_conserves_energy(rng):
+    agama = pytest.importorskip("agama")
+    u = pytest.importorskip("astropy.units")
+    c = pytest.importorskip("astropy.coordinates")
+    from astro_polars.galactic import SolarParameters
+
+    pot = _agama_milky_way(agama)
+    ic = np.array([-12.0, 3.0, 6.0, 60.0, -150.0, 90.0])
+    _, traj = agama.orbit(potential=pot, ic=ic, time=3.0, trajsize=300)
+    E0 = pot.potential(ic[:3]) + 0.5 * (ic[3:] ** 2).sum()
+    Lz0 = ic[0] * ic[4] - ic[1] * ic[3]
+    kms = u.km / u.s
+    s = c.SkyCoord(
+        x=traj[:, 0] * u.kpc,
+        y=traj[:, 1] * u.kpc,
+        z=traj[:, 2] * u.kpc,
+        v_x=traj[:, 3] * kms,
+        v_y=traj[:, 4] * kms,
+        v_z=traj[:, 5] * kms,
+        frame=c.Galactocentric(),
+    ).icrs
+    sky = pl.DataFrame(
+        {
+            "ra": s.ra.deg,
+            "dec": s.dec.deg,
+            "distance": s.distance.kpc,
+            "pmra": s.pm_ra_cosdec.to_value(u.mas / u.yr),
+            "pmdec": s.pm_dec.to_value(u.mas / u.yr),
+            "radial_velocity": s.radial_velocity.to_value(kms),
+        }
+    )
+    out = sky.galactic.calc(["E", "Lz"], potential=pot, solar=SolarParameters.astropy())
+    assert np.abs(out["E"].to_numpy() - E0).max() < 1.0  # (km/s)^2, of ~1.5e5
+    assert np.abs(out["Lz"].to_numpy() + Lz0).max() < 0.1  # kpc km/s
+    # the same sky positions read with the package default Sun: not the orbit's frame
+    off = sky.galactic.calc(["E", "Lz"], potential=pot)
+    assert np.ptp(off["E"].to_numpy()) > 300.0
+    assert np.ptp(off["Lz"].to_numpy()) > 10.0
+
+
+def test_agama_default_frame_is_solar_astropy(rng):
+    agama = pytest.importorskip("agama")
+    from astro_polars import coords
+    from astro_polars.galactic import SolarParameters
+
+    n = 200
+    df = pl.DataFrame(
+        {
+            "l": rng.uniform(0, 360, n),
+            "b": np.degrees(np.arcsin(rng.uniform(-1, 1, n))),
+            "distance": 10 ** rng.uniform(-1, 1.7, n),
+            "pmra": np.zeros(n),
+            "pmdec": np.zeros(n),
+            "radial_velocity": rng.normal(0, 150, n),
+        }
+    )
+    ref = np.column_stack(
+        agama.getGalactocentricFromGalactic(
+            np.radians(df["l"].to_numpy()),
+            np.radians(df["b"].to_numpy()),
+            df["distance"].to_numpy(),
+            np.zeros(n),
+            np.zeros(n),
+            df["radial_velocity"].to_numpy(),
+        )
+    )
+    eq = df.with_columns(
+        coords.rotate("l", "b", coords.GALACTIC_TO_ICRS)
+        .struct.rename_fields(["ra", "dec"])
+        .struct.unnest()
+    )
+    out = eq.galactic.calc(list(dynamics.PHASE_SPACE), solar=SolarParameters.astropy())
+    got = out.select(dynamics.PHASE_SPACE).to_numpy()
+    assert np.abs(got[:, :3] - ref[:, :3]).max() < 1e-3  # kpc
+    assert np.abs(got[:, 3:] - ref[:, 3:]).max() < 0.02  # km/s
